@@ -1,0 +1,6 @@
+.task
+.wails
+bin
+build/sidecar
+frontend/dist
+frontend/node_modules

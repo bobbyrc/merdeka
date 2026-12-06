@@ -1,0 +1,52 @@
+[env]
+_.path = ["{{env.HOME}}/go/bin"]
+
+[tasks.dev]
+description = "Run Merdeka in live-reload development mode"
+run = "wails3 dev -config ./build/config.yml"
+
+[tasks.build]
+description = "Build production frontend and native desktop binary"
+run = "wails3 build"
+
+[tasks.package]
+description = "Package native desktop app (.app on macOS / packages on Linux)"
+run = "wails3 package"
+
+[tasks.dmg]
+description = "Build macOS .dmg installer (includes bundled Skyscraper sidecar if built)"
+run = "wails3 task darwin:package:dmg"
+
+[tasks.sidecar]
+description = "Build (macOS) or download (Linux) the bundled Skyscraper sidecar"
+run = "./scripts/build-skyscraper.sh"
+
+[tasks.bindings]
+description = "Regenerate Wails TypeScript bindings from Go services"
+run = "wails3 generate bindings -ts -i -d frontend/bindings ./..."
+
+[tasks.test]
+description = "Run Go race tests, go vet, and frontend TypeScript check"
+run = [
+  "go test -race ./...",
+  "go vet ./...",
+  "cd frontend && npx tsc --noEmit",
+]
+
+[tasks.frontend]
+description = "Install frontend dependencies and build production bundle"
+run = [
+  "npm --prefix frontend install",
+  "npm --prefix frontend run build",
+]
+
+[tasks.setup]
+description = "One-time dev setup (install Wails v3 CLI and frontend dependencies)"
+run = [
+  "go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0",
+  "npm --prefix frontend install",
+]
+
+[tasks.clean]
+description = "Remove build artifacts (bin/ and frontend/dist/)"
+run = "rm -rf bin frontend/dist"

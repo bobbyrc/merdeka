@@ -1,0 +1,157 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional tag name to publish a GitHub Release (e.g. v0.1.0)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  SKYSCRAPER_VERSION: "3.21.2"
+
+jobs:
+  build-macos:
+    name: Build macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: amd64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Wails v3 CLI
+        run: |
+          go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Install Qt 6 (qtbase)
+        run: brew install qtbase
+
+      - name: Build Skyscraper sidecar
+        run: ./scripts/build-skyscraper.sh
+
+      - name: Build and package macOS DMG & .app bundle
+        run: |
+          wails3 task darwin:package:dmg ARCH=${{ matrix.arch }}
+          mkdir -p dist
+          mv bin/merdeka.dmg "dist/merdeka-darwin-${{ matrix.arch }}.dmg"
+          ditto -c -k --sequesterRsrc --keepParent bin/merdeka.app "dist/merdeka-darwin-${{ matrix.arch }}.app.zip"
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: merdeka-macos-${{ matrix.arch }}
+          path: |
+            dist/merdeka-darwin-${{ matrix.arch }}.dmg
+            dist/merdeka-darwin-${{ matrix.arch }}.app.zip
+
+  build-linux:
+    name: Build Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Wails v3 CLI
+        run: |
+          go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Install GTK4 and WebKitGTK build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev libwebkitgtk-6.0-dev pkg-config
+
+      - name: Fetch Skyscraper sidecar AppImage
+        run: ./scripts/build-skyscraper.sh
+
+      - name: Build Linux binary
+        run: wails3 build
+
+      - name: Stage Linux archive
+        run: |
+          STAGE_DIR="dist/merdeka-linux-${{ matrix.arch }}"
+          mkdir -p "${STAGE_DIR}/skyscraper"
+          cp bin/merdeka "${STAGE_DIR}/merdeka"
+          chmod +x "${STAGE_DIR}/merdeka"
+          cp "build/sidecar/linux-${{ matrix.arch }}/Skyscraper.AppImage" "${STAGE_DIR}/skyscraper/Skyscraper.AppImage"
+          chmod +x "${STAGE_DIR}/skyscraper/Skyscraper.AppImage"
+          cp -R THIRD_PARTY_LICENSES "${STAGE_DIR}/THIRD_PARTY_LICENSES"
+          tar -czf "dist/merdeka-linux-${{ matrix.arch }}.tar.gz" -C dist "merdeka-linux-${{ matrix.arch }}"
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: merdeka-linux-${{ matrix.arch }}
+          path: dist/merdeka-linux-${{ matrix.arch }}.tar.gz
+
+  release:
+    name: Publish GitHub Release
+    needs: [build-macos, build-linux]
+    if: startsWith(github.ref, 'refs/tags/') || inputs.tag != ''
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Fetch Skyscraper corresponding source archive
+        run: |
+          curl -fsSL "https://github.com/Gemba/skyscraper/archive/refs/tags/${SKYSCRAPER_VERSION}.tar.gz" \
+            -o "release-artifacts/skyscraper-${SKYSCRAPER_VERSION}-source.tar.gz"
+          cp THIRD_PARTY_LICENSES/Skyscraper-GPLv3.txt release-artifacts/Skyscraper-GPLv3.txt
+          cp THIRD_PARTY_LICENSES/NOTICE.md release-artifacts/NOTICE.md
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.tag }}
+          files: |
+            release-artifacts/*

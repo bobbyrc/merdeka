@@ -1,0 +1,174 @@
+--- a/src/screenscraper.h
++++ b/src/screenscraper.h
+@@ -28,6 +28,7 @@
+ 
+ #include "abstractscraper.h"
+ 
++#include <QElapsedTimer>
+ #include <QEventLoop>
+ #include <QJsonObject>
+ #include <QTimer>
+@@ -46,9 +47,11 @@
+     QString applyQuerySearchName(QString query) override;
+ 
+ private:
++    QElapsedTimer lastReqTimer;
+     QTimer limitTimer;
+     QTimer statusTimer;
+     QEventLoop limiter;
++    void waitRateLimit();
+     QList<QString> getSearchNames(const QFileInfo &info,
+                                   QString &debug) override;
+     void getSearchResults(QList<GameEntry> &gameEntries, QString searchName,
+--- a/src/screenscraper.cpp
++++ b/src/screenscraper.cpp
+@@ -42,16 +42,15 @@
+ constexpr int DELAY_NOTE_AFTER_SEC = 15;
+ 
+ constexpr int MINARTSIZE = 256;
++constexpr qint64 MIN_REQ_INTERVAL_MS = 1200;
++constexpr qint64 MAX_HASH_SIZE = 100LL * 1024 * 1024;
++constexpr qint64 HASH_READ_CHUNK = 1024 * 1024;
+ 
+ ScreenScraper::ScreenScraper(Settings *config,
+                              QSharedPointer<NetManager> manager)
+     : AbstractScraper(config, manager, MatchType::MATCH_ONE, TIMEOUT_SEC) {
+     connect(&limitTimer, &QTimer::timeout, &limiter, &QEventLoop::quit);
+-    limitTimer.setInterval(
+-        1200); // 1.2 second request limit set a bit above 1.0 as requested by
+-               // the good folks at ScreenScraper. Don't change!
+-    limitTimer.setSingleShot(false);
+-    limitTimer.start();
++    limitTimer.setSingleShot(true);
+ 
+     connect(&statusTimer, &QTimer::timeout, this, [=]() {
+         tctr = tctr + 1;
+@@ -82,6 +81,19 @@
+     fetchOrder.append(GameEntry::Elem::MANUAL);
+     fetchOrder.append(GameEntry::Elem::FANART);
+     fetchOrder.append(GameEntry::Elem::BACKCOVER);
++}
++
++void ScreenScraper::waitRateLimit() {
++    // 1.2 second request limit set a bit above 1.0 as requested by
++    // the good folks at ScreenScraper. Don't change!
++    if (lastReqTimer.isValid()) {
++        qint64 elapsed = lastReqTimer.elapsed();
++        if (elapsed < MIN_REQ_INTERVAL_MS) {
++            limitTimer.start(static_cast<int>(MIN_REQ_INTERVAL_MS - elapsed));
++            limiter.exec();
++        }
++    }
++    lastReqTimer.start();
+ }
+ 
+ void ScreenScraper::getSearchResults(QList<GameEntry> &gameEntries,
+@@ -118,7 +130,7 @@
+     statusTimer.start(1000);
+ 
+     for (int retries = 0; retries < RETRIESMAX; ++retries) {
+-        limiter.exec();
++        waitRateLimit();
+         netComm->request(gameUrl);
+         q.exec();
+         data = netComm->getData();
+@@ -397,7 +409,7 @@
+     QByteArray d;
+     if (!url.isEmpty()) {
+         for (int retries = 0; retries < RETRIESMAX; ++retries) {
+-            limiter.exec();
++            waitRateLimit();
+             d = downloadMedia(url);
+             if (d.size() >= MINARTSIZE) {
+                 break;
+@@ -410,7 +422,7 @@
+ void ScreenScraper::downloadBinary(const QString &url, const QString &type,
+                                    GameEntry &game) {
+     for (int retries = 0; retries < RETRIESMAX; ++retries) {
+-        limiter.exec();
++        waitRateLimit();
+         netComm->request(url);
+         q.exec();
+         if (netComm->getError(config->verbosity) == QNetworkReply::NoError) {
+@@ -524,7 +536,35 @@
+     debug.append("Base name: '" + baseName + "'\n");
+ 
+     QString searchName = lookupSearchName(info, baseName, debug);
++
++    if (info.size() == 0) {
++        // file not accessible or size is 0
++        // query only by game title
++        searchNames.append("romnom=" + QUrl::toPercentEncoding(searchName, "()"));
++        return searchNames;
++    }
++
++    if (!config->searchStem.isEmpty()) {
++        QString fnWithExt = info.fileName();
++        const QStringList stems =
++            QString(config->searchStem).remove('*').split(' ', Qt::SkipEmptyParts);
++        for (const auto &e : stems) {
++            if (fnWithExt.endsWith(e, Qt::CaseInsensitive)) {
++                QString romName = fnWithExt.replace(
++                    fnWithExt.length() - e.length(), e.length(), "");
++                searchNames.append("romnom=" +
++                                   QUrl::toPercentEncoding(romName, "()"));
++                return searchNames;
++            }
++        }
++    }
+ 
++    if (info.size() > MAX_HASH_SIZE) {
++        searchNames.append("romnom=" + QUrl::toPercentEncoding(searchName, "()") +
++                           "&romtaille=" + QString::number(info.size()));
++        return searchNames;
++    }
++
+     QList<QString> hashList;
+     QCryptographicHash md5(QCryptographicHash::Md5);
+     QCryptographicHash sha1(QCryptographicHash::Sha1);
+@@ -600,7 +640,7 @@
+         if (romFile.open(QIODevice::ReadOnly)) {
+             while (!romFile.atEnd()) {
+ 
+-                QByteArray dataSeg = romFile.read(1024);
++                QByteArray dataSeg = romFile.read(HASH_READ_CHUNK);
+                 md5.addData(dataSeg);
+                 sha1.addData(dataSeg);
+                 crc.pushData(1, dataSeg.data(), dataSeg.length());
+@@ -631,32 +671,10 @@
+     hashList.append(md5Result.toUpper());
+     hashList.append(sha1Result.toUpper());
+ 
+-    if (info.size() != 0) {
+-        QString fnWithExt = info.fileName();
+-        bool searchByStem = false;
+-        if (!config->searchStem.isEmpty()) {
+-            for (const auto &e : config->searchStem.remove('*').split(' ')) {
+-                if (fnWithExt.endsWith(e, Qt::CaseInsensitive)) {
+-                    searchByStem = true;
+-                    QString romName = fnWithExt.replace(
+-                        fnWithExt.length() - e.length(), e.length(), "");
+-                    searchNames.append("romnom=" +
+-                                       QUrl::toPercentEncoding(romName, "()"));
+-                    break;
+-                }
+-            }
+-        }
+-        if (!searchByStem) {
+-            searchNames.append(
+-                "crc=" + hashList.at(1) + "&md5=" + hashList.at(2) +
+-                "&sha1=" + hashList.at(3) + "&romnom=" + hashList.at(0) +
+-                "&romtaille=" + QString::number(info.size()));
+-        }
+-    } else {
+-        // file not accessible or size is 0
+-        // query only by game title
+-        searchNames.append("romnom=" + hashList.at(0));
+-    }
++    searchNames.append(
++        "crc=" + hashList.at(1) + "&md5=" + hashList.at(2) +
++        "&sha1=" + hashList.at(3) + "&romnom=" + hashList.at(0) +
++        "&romtaille=" + QString::number(info.size()));
+ 
+     return searchNames;
+ }

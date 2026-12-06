@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Name=Merdeka
+Comment=GUI for Gemba/Skyscraper
+# The Exec line includes %u to pass the URL to the application
+Exec=/usr/local/bin/merdeka %u
+Terminal=false
+Type=Application
+Icon=merdeka
+Categories=Utility;
+StartupWMClass=merdeka
+
+ 
